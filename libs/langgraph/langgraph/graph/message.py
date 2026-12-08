@@ -206,15 +206,16 @@ def add_messages(
     for m in left:
         if m.id is None:
             m.id = str(uuid.uuid4())
-    left_ids = {m.id for m in left}
+    merged_by_id = None
     for idx, m in enumerate(right):
-        # An auto id that names no message here is langchain-core's default, not a target.
-        if m.id is None or (
-            is_auto_id(m.id)
-            and not isinstance(m, RemoveMessage)
-            and m.id not in left_ids
-        ):
+        mid = m.id
+        if mid is None:
             m.id = str(uuid.uuid4())
+        elif is_auto_id(mid) and not isinstance(m, RemoveMessage):
+            if merged_by_id is None:
+                merged_by_id = {m.id: i for i, m in enumerate(left)}
+            if mid not in merged_by_id:
+                m.id = str(uuid.uuid4())
         if isinstance(m, RemoveMessage) and m.id == REMOVE_ALL_MESSAGES:
             remove_all_idx = idx
 
@@ -223,7 +224,8 @@ def add_messages(
 
     # merge
     merged = left.copy()
-    merged_by_id = {m.id: i for i, m in enumerate(merged)}
+    if merged_by_id is None:
+        merged_by_id = {m.id: i for i, m in enumerate(merged)}
     ids_to_remove = set()
     for m in right:
         if (existing_idx := merged_by_id.get(m.id)) is not None:

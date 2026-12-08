@@ -25,6 +25,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel
 from typing_extensions import TypedDict
 
+from langgraph.channels.binop import BinaryOperatorAggregate
 from langgraph.channels.delta import DeltaChannel
 from langgraph.channels.last_value import LastValue
 from langgraph.graph import END, START, StateGraph
@@ -33,7 +34,7 @@ from langgraph.graph.message import (
     add_messages,
     input_message_id,
 )
-from langgraph.pregel import NodeBuilder, Pregel
+from langgraph.pregel import NodeBuilder, Pregel, _messages
 from langgraph.types import Command, Durability, Overwrite, interrupt
 
 pytestmark = pytest.mark.anyio
@@ -709,19 +710,24 @@ def test_a_resumed_step_applies_the_message_id_it_saved(
 
 
 @pytest.mark.parametrize("channel", MESSAGES_CHANNELS)
+@pytest.mark.parametrize(
+    "make_message",
+    [
+        pytest.param(lambda: {"role": "user", "content": "hello"}, id="dict"),
+        pytest.param(lambda: HumanMessage("hello", id=AUTO_ID), id="auto-id"),
+    ],
+)
 def test_a_command_update_applies_the_message_id_it_saved(
-    channel: Any, sync_checkpointer: BaseCheckpointSaver
+    channel: Any, sync_checkpointer: BaseCheckpointSaver, make_message: Any
 ) -> None:
     graph = _build_graph(sync_checkpointer, channel=channel(), write=lambda: [])
     config = {"configurable": {"thread_id": "t"}}
     graph.invoke({"messages": [HumanMessage("a", id="a")]}, config)
 
-    graph.invoke(
-        Command(update={"messages": [{"role": "user", "content": "hello"}]}), config
-    )
+    graph.invoke(Command(update={"messages": [make_message()]}), config)
 
     saved = _hello_write_id(sync_checkpointer, config)
-    assert saved, "the saved write should carry an id"
+    assert saved and saved != AUTO_ID, "the saved write should carry a stable id"
     assert _hello_ids(graph, config) == [saved, saved]
 
 
@@ -1079,3 +1085,48 @@ def test_a_saved_auto_id_still_names_its_message(channel: Any) -> None:
     assert [(m.content, m.id) for m in graph.get_state(config).values["messages"]] == [
         ("edited", kept.id)
     ]
+
+
+def test_stamped_writes_keep_their_containers_and_do_not_read_saved_ids(mocker):
+    spec = BinaryOperatorAggregate(list, add_messages)
+    saved = spec.from_checkpoint([HumanMessage("saved", id=AUTO_ID)])
+    lookup = mocker.spy(_messages, "_saved_message_ids")
+    message = HumanMessage("stamped", id="lc_run-1")
+    messages = [message, RemoveMessage(id=AUTO_ID)]
+    opaque = {"nested": [[{"role": "user", "content": "not a message write"}]]}
+    writes = [("messages", messages), ("other", opaque), ("other", "text")]
+    original_writes = writes.copy()
+
+    _messages.ensure_message_ids({"messages": spec}, writes, saved={"messages": saved})
+
+    assert all(new is original for new, original in zip(writes, original_writes))
+    assert message.id == "lc_run-1"
+    lookup.assert_not_called()
+
+
+def test_mixed_overwrite_copies_only_the_changed_containers(mocker):
+    spec = BinaryOperatorAggregate(list, add_messages)
+    saved = spec.from_checkpoint([HumanMessage("saved", id=AUTO_ID)])
+    lookup = mocker.spy(_messages, "_saved_message_ids")
+    saved_edit = HumanMessage("edited", id=AUTO_ID)
+    new = HumanMessage("new", id=f"lc_{uuid.uuid4()}")
+    remove = RemoveMessage(id=AUTO_ID)
+    wire = {"role": "user", "content": "wire"}
+    opaque = {"nested": [{"text": "unchanged"}]}
+    pair = ["user", "pair"]
+    value = Overwrite((saved_edit, new, wire, opaque, pair, remove))
+    writes = [("messages", value)]
+
+    _messages.ensure_message_ids({"messages": spec}, writes, saved={"messages": saved})
+
+    (edit, stamped, stamped_wire, unchanged, converted, removal) = writes[0][1].value
+    assert isinstance(writes[0][1].value, tuple)
+    assert edit is saved_edit and edit.id == AUTO_ID
+    assert stamped is new and uuid.UUID(stamped.id).version == 4
+    assert stamped_wire is not wire and uuid.UUID(stamped_wire["id"]).version == 4
+    assert unchanged is opaque
+    assert isinstance(converted, HumanMessage) and converted.content == "pair"
+    assert removal is remove and removal.id == AUTO_ID
+    assert value.value[2] is wire and "id" not in wire
+    assert value.value[4] is pair and pair == ["user", "pair"]
+    lookup.assert_called_once_with(saved)
